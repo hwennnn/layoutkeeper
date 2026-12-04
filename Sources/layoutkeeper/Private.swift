@@ -57,15 +57,28 @@ enum PrivateAPI {
         return unsafeBitCast(sym, to: AssignFn.self)
     }()
 
-    /// Move every window of an app to one desktop, without switching the desktop on screen. The assignment
-    /// is cleared again right away, so windows the app opens later appear wherever the user is.
+    /// Move every window of each app to one desktop, without switching the desktop on screen. All apps go
+    /// in one step. The assignments are cleared again right away, so windows the apps open later appear
+    /// wherever the user is.
     @discardableResult
-    static func moveApp(pid: pid_t, toSpace sid: UInt64) -> Bool {
-        guard let assign, sid != 0 else { return false }
-        let ok = assign(CGSMainConnectionID(), pid, sid) == 0
+    static func moveApps(_ moves: [(pid: pid_t, space: UInt64)]) -> Bool {
+        let moves = moves.filter { $0.space != 0 }
+        guard let assign, !moves.isEmpty else { return false }
+        let cid = CGSMainConnectionID()
+        var ok = true
+        for m in moves where assign(cid, m.pid, m.space) != 0 { ok = false }
         usleep(150_000)
-        _ = assign(CGSMainConnectionID(), pid, 0)
+        for m in moves { _ = assign(cid, m.pid, 0) }
+        usleep(60_000)
         return ok
+    }
+
+    @discardableResult
+    static func moveApp(pid: pid_t, toSpace sid: UInt64) -> Bool { moveApps([(pid, sid)]) }
+
+    /// UUID keys of the desktops on screen right now.
+    static var visibleSpaceKeys: Set<String> {
+        Set(managedSpaces().values.flatMap { $0.filter(\.current).map(\.key) })
     }
 
     static var activeSpace: UInt64 { CGSGetActiveSpace(CGSMainConnectionID()) }

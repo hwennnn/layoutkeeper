@@ -96,45 +96,63 @@ enum AX {
     private static var unresponsiveLogged: [pid_t: Date] = [:]
     private static var timeoutSet = false
 
+    /// How long each app took to read last time; slow ones are read last so they hold nobody else up.
+    private static var cost: [pid_t: TimeInterval] = [:]
+
+    /// Regular (dock-visible) apps worth reading, the quickest to answer first.
+    static func candidates(ignore: Set<String>, only: String? = nil) -> [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter { ra in
+            guard ra.activationPolicy == .regular, !ra.isTerminated else { return false }
+            let bid = ra.bundleIdentifier ?? "pid.\(ra.processIdentifier)"
+            return !ignore.contains(bid) && (only == nil || only == bid)
+        }.enumerated().sorted { a, b in
+            let ca = (cost[a.element.processIdentifier] ?? 0) > 0.3, cb = (cost[b.element.processIdentifier] ?? 0) > 0.3
+            return ca != cb ? cb : a.offset < b.offset
+        }.map(\.element)
+    }
+
     /// Regular (dock-visible) apps and their standard windows.
     /// - retryAfter: how long an app that did not answer is left alone (shorter during a restore).
     static func apps(ignore: Set<String>, only: String? = nil, retryAfter: TimeInterval = 20) -> [AXApp] {
+        candidates(ignore: ignore, only: only).map { read($0, retryAfter: retryAfter) }
+    }
+
+    /// One app and its standard windows, on every desktop.
+    static func read(_ ra: NSRunningApplication, retryAfter: TimeInterval = 20) -> AXApp {
         if !timeoutSet {
             // Applies to every element, including the ones made from remote tokens (default is 6 seconds per call).
             AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1.5)
             timeoutSet = true
         }
-        var out: [AXApp] = []
-        for ra in NSWorkspace.shared.runningApplications {
-            guard ra.activationPolicy == .regular, !ra.isTerminated else { continue }
-            let bid = ra.bundleIdentifier ?? "pid.\(ra.processIdentifier)"
-            if ignore.contains(bid) { continue }
-            if let only, only != bid { continue }
-            let el = AXUIElementCreateApplication(ra.processIdentifier)
-            AXUIElementSetMessagingTimeout(el, 1.5)
-            if let t = unresponsive[ra.processIdentifier], Date().timeIntervalSince(t) < retryAfter {
-                out.append(AXApp(app: ra, element: el, windows: [], answered: false))
-                continue
-            }
-            var role: CFTypeRef?
-            if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role) == .cannotComplete {
-                // Busy apps do this all day; one line an hour per app is enough.
-                if Date().timeIntervalSince(unresponsiveLogged[ra.processIdentifier] ?? .distantPast) > 3600 {
-                    unresponsiveLogged[ra.processIdentifier] = Date()
-                    Log.info("\(ra.localizedName ?? bid) is busy and not answering; its windows are skipped until it does")
-                }
-                unresponsive[ra.processIdentifier] = Date()
-                out.append(AXApp(app: ra, element: el, windows: [], answered: false))
-                continue
-            }
-            unresponsive[ra.processIdentifier] = nil
-            var wins = windows(of: el, pid: ra.processIdentifier)
-            wins += hiddenWindows(pid: ra.processIdentifier, excluding: Set(wins.map(\.windowID)), startIndex: wins.count)
-            let spaces = PrivateAPI.spaces(for: wins.map(\.windowID))
-            for i in wins.indices { wins[i].space = spaces[wins[i].windowID] ?? 0 }
-            out.append(AXApp(app: ra, element: el, windows: wins))
+        let pid = ra.processIdentifier
+        let bid = ra.bundleIdentifier ?? "pid.\(pid)"
+        let el = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(el, 1.5)
+        let began = Date()
+        defer {
+            cost[pid] = Date().timeIntervalSince(began)
+            if cost[pid]! > 0.3 { Log.debug(String(format: "%@ took %.2f s to read", bid, cost[pid]!)) }
+            if cost.count > 400 { cost.removeAll() }
         }
-        return out
+        if let t = unresponsive[pid], Date().timeIntervalSince(t) < retryAfter {
+            return AXApp(app: ra, element: el, windows: [], answered: false)
+        }
+        var role: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role) == .cannotComplete {
+            // Busy apps do this all day; one line an hour per app is enough.
+            if Date().timeIntervalSince(unresponsiveLogged[pid] ?? .distantPast) > 3600 {
+                unresponsiveLogged[pid] = Date()
+                Log.info("\(ra.localizedName ?? bid) is busy and not answering; its windows are skipped until it does")
+            }
+            unresponsive[pid] = Date()
+            return AXApp(app: ra, element: el, windows: [], answered: false)
+        }
+        unresponsive[pid] = nil
+        var wins = windows(of: el, pid: pid)
+        wins += hiddenWindows(pid: pid, excluding: Set(wins.map(\.windowID)), startIndex: wins.count)
+        let spaces = PrivateAPI.spaces(for: wins.map(\.windowID))
+        for i in wins.indices { wins[i].space = spaces[wins[i].windowID] ?? 0 }
+        return AXApp(app: ra, element: el, windows: wins)
     }
 
     private static var electronEnabled = Set<pid_t>()
@@ -150,8 +168,9 @@ enum AX {
 
     /// Cache of remote-token elements per window id; they stay valid for the window's lifetime.
     private static var hiddenCache: [CGWindowID: (pid: pid_t, element: AXUIElement)] = [:]
-    /// Windows the scan could not reach, and when; they are retried after a minute instead of on every poll.
-    private static var unreachable: [CGWindowID: Date] = [:]
+    /// Windows the scan could not reach: when, and how often. The scan costs up to two seconds, so they are
+    /// retried after a minute, then five, then every half hour, instead of on every poll.
+    private static var unreachable: [CGWindowID: (at: Date, tries: Int)] = [:]
 
     /// Windows of `pid` that exist on other Spaces and are therefore missing from `kAXWindowsAttribute`.
     static func hiddenWindows(pid: pid_t, excluding listed: Set<CGWindowID>, startIndex: Int) -> [AXWindow] {
@@ -166,7 +185,7 @@ enum AX {
         for wid in wanted {
             if let c = hiddenCache[wid], c.pid == pid, string(c.element, kAXRoleAttribute as String) == (kAXWindowRole as String) {
                 elements[wid] = c.element
-            } else if unreachable[wid].map({ Date().timeIntervalSince($0) > 60 }) ?? true { missing.insert(wid) }
+            } else if unreachable[wid].map({ Date().timeIntervalSince($0.at) > [60, 300, 1800][min($0.tries, 3) - 1] }) ?? true { missing.insert(wid) }
         }
         if !missing.isEmpty {
             let found = PrivateAPI.hiddenWindowElements(pid: pid, wanted: missing)
@@ -175,8 +194,8 @@ enum AX {
                 hiddenCache[wid] = (pid, el)
                 unreachable[wid] = nil
             }
-            for wid in missing where found[wid] == nil { unreachable[wid] = Date() }
-            if unreachable.count > 500 { unreachable = unreachable.filter { Date().timeIntervalSince($0.value) < 60 } }
+            for wid in missing where found[wid] == nil { unreachable[wid] = (Date(), (unreachable[wid]?.tries ?? 0) + 1) }
+            if unreachable.count > 500 { unreachable = unreachable.filter { Date().timeIntervalSince($0.value.at) < 1800 } }
         }
         var out: [AXWindow] = []
         for (wid, w) in elements.sorted(by: { $0.key < $1.key }) {

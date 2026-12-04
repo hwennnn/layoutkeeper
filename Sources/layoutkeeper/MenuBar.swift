@@ -11,12 +11,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
     /// Boolean settings exposed in the Settings submenu (key, menu title).
     private static let toggles: [(String, String)] = [
         ("restoreOnDisplayChange", "Restore When Monitors Change"),
-        ("restoreDesktops", "Move Desktops Back to Their Monitor"),
-        ("moveWindowsToDesktops", "Move Windows Back to Their Desktop"),
+        ("moveWindowsToDesktops", "Move Apps Back to Their Desktop"),
         ("autosave", "Remember Layout Automatically"),
         ("preferPinned", "Always Restore the Pinned Layout"),
         ("placeOnLaunch", "Place Apps When They Open"),
         ("launchMissingApps", "Open Missing Apps on Restore"),
+        ("restoreDesktops", "Rearrange Desktops with Mission Control (slow)"),
     ]
 
     init(watcher: Watcher) {
@@ -64,20 +64,27 @@ final class MenuBar: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
-        header(Displays.label(displays))
         let chosen = file?.preferred(pinnedFirst: config.preferPinned)
         if let layout = chosen?.layout {
             let open = layout.open.count
-            let desks = DesktopFilter.present(in: layout, includeRemembered: false).filter { $0 != .unknown }.count
-            if open > 0 {
-                let grid = NSMenuItem()
-                grid.view = DesktopGridView(layout: layout) { [weak self] f in self?.showLayouts(desktop: f) }
-                menu.addItem(grid)
+            let sections = DeskRowView.sections(layout)
+            let desks = sections.reduce(0) { $0 + $1.desks.count }
+            if sections.isEmpty { header(Displays.label(displays)) }
+            // Desktop by desktop: which apps live there.
+            let visible = PrivateAPI.visibleSpaceKeys
+            for s in sections {
+                header(s.title)
+                for d in s.desks {
+                    let row = NSMenuItem()
+                    row.view = DeskRowView(layout: layout, desk: d, current: visible.contains(d.spaceKey)) { [weak self] in self?.showLayouts(desktop: .desk(d)) }
+                    menu.addItem(row)
+                }
             }
             var line = open == 0 ? "No open windows saved" : "\(open) window\(open == 1 ? "" : "s")\(desks > 1 ? " on \(desks) desktops" : "")"
             line += chosen?.pinned == true ? " · pinned \(Self.when(layout.savedAt))" : " · saved \(Self.when(layout.savedAt))"
             info(line)
         } else {
+            header(Displays.label(displays))
             info(config.autosave ? "Nothing saved yet. Arrange your windows;\nthey are remembered within a minute."
                                  : "Nothing saved yet. Arrange your windows and pin the layout.")
         }

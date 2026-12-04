@@ -54,6 +54,13 @@ enum Boot {
     }()
 }
 
+/// One desktop (Space) of a saved layout: the display it was on and its position there ("Desktop 2").
+struct Desk: Hashable {
+    let displayKey: String
+    let number: Int
+    let spaceKey: String
+}
+
 struct Layout: Codable {
     var fingerprint: String
     var label: String
@@ -66,6 +73,32 @@ struct Layout: Codable {
     /// Windows of apps that were open when this was saved (not just remembered from an earlier time).
     var open: [WindowRecord] { windows.filter { $0.stale != true } }
     var remembered: [WindowRecord] { windows.filter { $0.stale == true } }
+
+    /// The desktop a saved window was on, if known. Layouts from before desktops were recorded per display
+    /// only have a number counted across all displays.
+    func desk(of r: WindowRecord) -> Desk? {
+        guard let key = r.spaceKey else { return r.desktop.map { Desk(displayKey: r.displayKey, number: $0, spaceKey: "n:\($0)") } }
+        for (dk, keys) in desktops ?? [:] { if let i = keys.firstIndex(of: key) { return Desk(displayKey: dk, number: i + 1, spaceKey: key) } }
+        return nil
+    }
+
+    /// Displays in the order they are listed everywhere: main first.
+    var orderedDisplays: [DisplayInfo] { displays.sorted { ($0.isMain ? 0 : 1, $0.key) < ($1.isMain ? 0 : 1, $1.key) } }
+
+    /// Desktops that hold windows: display by display, in desktop order.
+    func desks(includeRemembered: Bool = true) -> [Desk] {
+        let order = orderedDisplays.map(\.key)
+        func rank(_ d: Desk) -> (Int, Int, String) { (order.firstIndex(of: d.displayKey) ?? order.count, d.number, d.spaceKey) }
+        return Set((includeRemembered ? windows : open).compactMap(desk(of:))).sorted { rank($0) < rank($1) }
+    }
+
+    /// App names on a desktop, each once, largest window first.
+    func apps(on d: Desk, includeRemembered: Bool = false) -> [WindowRecord] {
+        var seen = Set<String>()
+        return (includeRemembered ? windows : open).filter { desk(of: $0) == d }
+            .sorted { ($0.rel.w * $0.rel.h, $1.appName) > ($1.rel.w * $1.rel.h, $0.appName) }
+            .filter { seen.insert($0.bundleID).inserted }
+    }
 
     /// Drop what no longer helps: exact duplicates, and positions remembered for apps not seen for `maxAge`.
     /// `deep` (one-time clean-up of files written by older versions) also drops, per app, every record older
@@ -108,7 +141,7 @@ struct LayoutFile: Codable {
 
 struct Config: Codable {
     var restoreOnDisplayChange = true
-    var restoreDesktops = true
+    var restoreDesktops = false
     var autosave = true
     var placeOnLaunch = true
     var launchMissingApps = false
@@ -119,14 +152,14 @@ struct Config: Codable {
     var menuBarIcon = true
     var pollSeconds = 5.0
     var autosaveEveryTicks = 3
-    var debounceSeconds = 4.0
+    var debounceSeconds = 1.0
     var ignoreBundleIDs: [String] = ["com.apple.finder"]
 
     init() {}
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         restoreOnDisplayChange = try c.decodeIfPresent(Bool.self, forKey: .restoreOnDisplayChange) ?? true
-        restoreDesktops = try c.decodeIfPresent(Bool.self, forKey: .restoreDesktops) ?? true
+        restoreDesktops = try c.decodeIfPresent(Bool.self, forKey: .restoreDesktops) ?? false
         autosave = try c.decodeIfPresent(Bool.self, forKey: .autosave) ?? true
         placeOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .placeOnLaunch) ?? true
         launchMissingApps = try c.decodeIfPresent(Bool.self, forKey: .launchMissingApps) ?? false
@@ -135,7 +168,7 @@ struct Config: Codable {
         menuBarIcon = try c.decodeIfPresent(Bool.self, forKey: .menuBarIcon) ?? true
         pollSeconds = try c.decodeIfPresent(Double.self, forKey: .pollSeconds) ?? 5.0
         autosaveEveryTicks = try c.decodeIfPresent(Int.self, forKey: .autosaveEveryTicks) ?? 3
-        debounceSeconds = try c.decodeIfPresent(Double.self, forKey: .debounceSeconds) ?? 4.0
+        debounceSeconds = try c.decodeIfPresent(Double.self, forKey: .debounceSeconds) ?? 1.0
         ignoreBundleIDs = try c.decodeIfPresent([String].self, forKey: .ignoreBundleIDs) ?? ["com.apple.finder"]
     }
 }

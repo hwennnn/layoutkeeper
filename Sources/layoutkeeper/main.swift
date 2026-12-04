@@ -22,7 +22,7 @@ layoutkeeper — remember and restore window layouts per monitor set
   list                    Show known monitor sets and what is saved for them.
   show [--auto|--pinned]  Print the saved layout for the current monitor set.
   capture                 Print the live layout as JSON.
-  render [--grid] [--desktop N] [--dark] [--demo] [--out file.png]
+  render [--menu] [--desktop N] [--dark] [--demo] [--out file.png]
                           Draw the saved layout (or a made-up demo one) to a PNG.
   displays                Print connected displays.
   forget [--auto|--pinned|--all]
@@ -77,7 +77,7 @@ func printLayout(_ l: Layout) {
     print("\(l.label) [\(l.fingerprint)] saved \(fmtDate(l.savedAt)) — \(l.windows.count) windows")
     for d in l.displays { print("  display \(d.name)\(d.isMain ? " (main)" : ""): \(d.frame.short)  key=\(d.key)") }
     for w in l.windows {
-        let flags = [w.desktop.map { "desktop \($0)" }, w.minimized ? "min" : nil, w.stale == true ? "remembered" : nil].compactMap { $0 }.joined(separator: ", ")
+        let flags = [l.desk(of: w).map { "desktop \($0.number)" }, w.minimized ? "min" : nil, w.stale == true ? "remembered" : nil].compactMap { $0 }.joined(separator: ", ")
         print("  \(w.appName.padding(toLength: 18, withPad: " ", startingAt: 0)) \(w.abs.short.padding(toLength: 22, withPad: " ", startingAt: 0)) \(w.title.prefix(60))\(flags.isEmpty ? "" : "  [\(flags)]")")
     }
 }
@@ -268,15 +268,21 @@ case "render":
     let size = NSSize(width: Double(opt("--width") ?? "") ?? 1200, height: Double(opt("--height") ?? "") ?? 560)
     NSApplication.shared.appearance = NSAppearance(named: flag("--dark") ? .darkAqua : .aqua)
     let view: NSView
-    if flag("--grid") {
-        view = DesktopGridView(layout: l) { _ in }
-    } else {
+    let desks = l.desks(includeRemembered: false)
+    if flag("--menu") {
+        view = DeskRowView.preview(l)
+    } else if let d = opt("--desktop") {
         let m = LayoutMapView(frame: NSRect(origin: .zero, size: size))
         m.layout = l
-        if let d = opt("--desktop") { m.filter = d == "none" ? .unknown : (Int(d).map { .desktop($0) } ?? .all) }
+        m.filter = d == "none" ? .unknown : (Int(d).flatMap { desks.indices.contains($0 - 1) ? .desk(desks[$0 - 1]) : nil } ?? .all)
         view = m
+    } else {
+        let b = DeskBoardView(frame: NSRect(origin: .zero, size: size).insetBy(dx: 16, dy: 16))
+        b.saved = l
+        b.layoutSubtreeIfNeeded()
+        view = b
     }
-    let bg = NSView(frame: view.bounds)
+    let bg = NSView(frame: view.frame.insetBy(dx: -view.frame.minX, dy: -view.frame.minY))
     bg.wantsLayer = true
     bg.layer?.backgroundColor = (flag("--dark") ? NSColor(white: 0.16, alpha: 1) : NSColor(white: 0.97, alpha: 1)).cgColor
     bg.addSubview(view)

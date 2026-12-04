@@ -5,7 +5,7 @@ set is connected again. Native macOS, no dependencies, runs as a LaunchAgent.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/desktops-dark.png">
-  <img src="docs/desktops-light.png" width="444" alt="One thumbnail per desktop, showing where each window goes">
+  <img src="docs/desktops-light.png" width="330" alt="Each desktop with the apps that live on it">
 </picture>
 
 Requires macOS 13 or later and the Swift toolchain (Xcode or the Command Line Tools) to build.
@@ -13,20 +13,16 @@ Requires macOS 13 or later and the Swift toolchain (Xcode or the Command Line To
 - **Automatic memory.** While your windows sit still, the daemon snapshots their frames for the
   current monitor set ("how I left it last time"). When the monitor set changes (dock/undock,
   clamshell, a new display) or the Mac wakes up, it puts windows back the way you last left them on
-  that set, and checks again for a few seconds until they stay put. If the screen is locked it waits
+  that set about a second later, and checks again for a few seconds until they stay put. If the screen is locked it waits
   for the unlock.
 - **Pinned layouts.** `layoutkeeper save` pins the current arrangement for the current monitor set: a
   snapshot you can go back to with **Restore Pinned Layout** or `restore --pinned`. Turn on
   **Always Restore the Pinned Layout** (`preferPinned`) to make every restore use it instead.
-- **Desktops go back to their monitor.** When a monitor is unplugged macOS moves its desktops onto the
-  remaining display, and when it is plugged back in gives it a single fresh desktop. LayoutKeeper
-  remembers which desktops (Spaces) belong on which monitor and, on reconnect, drives Mission Control
-  to drag them back, removes the empty desktop macOS made up, and adds any that are missing. Desktops
-  with windows are never removed. Toggle with **Move Desktops Back to Their Monitor** or `restoreDesktops`.
-- **Windows go back to their desktop.** If an app's windows ended up on a different desktop than the
-  one they were saved on (macOS does this when a monitor goes away), a restore sends the app back
-  without switching the desktop you are looking at. Toggle with **Move Windows Back to Their Desktop**
-  or `moveWindowsToDesktops`.
+- **Every desktop keeps its apps.** For each monitor LayoutKeeper remembers which apps live on
+  Desktop 1, Desktop 2 and so on. macOS piles everything onto one desktop when a monitor goes away;
+  on reconnect every app is sent back to its desktop in a single step, without switching the desktop
+  you are looking at and without Mission Control, and its windows get their positions back. It takes
+  about a second. Toggle with **Move Apps Back to Their Desktop** or `moveWindowsToDesktops`.
 - **Place on launch.** When an app that is part of the layout is opened (or shows its first window
   again), its windows are moved to where they belong.
 - **Arrangement-proof.** Frames are stored relative to the display they were on, so a monitor moved
@@ -54,9 +50,8 @@ can be re-run after code changes without re-granting. If the grant ever looks st
 
 The menu bar item (a window icon; ⚠ when the Accessibility permission is missing, dimmed when paused) shows:
 
-- the connected monitor set and a **thumbnail per desktop** of the open windows that restores will
-  put back. The desktops on screen right now are in bold. Click a thumbnail to open it in the Layouts
-  window; hover for the apps on it.
+- every monitor with its **desktops and the apps on each**, as restores will put them back. The
+  desktops on screen right now are in bold. Click one to open it in the Layouts window.
 - the last action (restore, pin, placement) with its details in a submenu,
 - **Restore Layout Now** ⌘R, **Show Layouts…** ⌘L, **Pause** ⌘P,
 - **Pinned Layout**: pin the current layout ⌘S, restore the pinned one, or forget it,
@@ -64,7 +59,8 @@ The menu bar item (a window icon; ⚠ when the Accessibility permission is missi
   to the config file, layouts folder and log.
 
 **Show Layouts…** opens a window with a map of every saved layout: pick a monitor set, pinned or
-remembered, and a desktop. Windows are drawn on their displays with app icons and listed in a table
+remembered, and a desktop. All desktops are shown side by side; click one for a closer look. Windows
+are drawn on their display with app icons and listed in a table
 with title, display, desktop, position and state. **Show closed apps** adds (dashed) where apps that
 are not running were last seen; they are placed there when they open. Positions of apps not opened
 for a month are forgotten. Pin, restore and forget from there too. `layoutkeeper open [desktop]`
@@ -79,10 +75,10 @@ layoutkeeper list                  # known monitor sets and what is saved for ea
 layoutkeeper show [--auto|--pinned] # windows in the saved layout
 layoutkeeper status                # daemon + permission + saved layouts
 layoutkeeper forget [--pinned|--auto|--all]
-layoutkeeper desktops [--dry-run]  # put desktops (Spaces) back on their monitors now
+layoutkeeper desktops [--dry-run]  # drag desktops (Spaces) back to their monitors with Mission Control
 layoutkeeper reload                # tell the daemon to restore, as if a monitor was just connected
 layoutkeeper open [desktop]        # open the Layouts window
-layoutkeeper render --grid --out preview.png   # draw the saved layout to a PNG (--demo: a made-up one)
+layoutkeeper render --menu --out preview.png   # draw the saved layout to a PNG (--demo: a made-up one)
 ```
 
 CLI commands that touch windows are executed by the daemon (which has the Accessibility grant),
@@ -95,15 +91,15 @@ so they work from any terminal.
 | key | default | meaning |
 |---|---|---|
 | `restoreOnDisplayChange` | `true` | restore when the monitor set changes or the Mac wakes up |
-| `restoreDesktops` | `true` | put desktops back on the monitor they belong to when monitors change |
+| `restoreDesktops` | `false` | also drag desktops back to their monitor with Mission Control (slow, takes over the screen) |
 | `autosave` | `true` | keep an automatic layout per monitor set |
 | `placeOnLaunch` | `true` | move a newly opened app's windows into place |
 | `launchMissingApps` | `false` | open apps that are in the layout but not running |
-| `moveWindowsToDesktops` | `true` | on restore, send an app's windows back to the desktop they were saved on |
+| `moveWindowsToDesktops` | `true` | on restore, send each app back to the desktop it was saved on |
 | `preferPinned` | `false` | restore the pinned layout instead of how the windows were last left |
 | `menuBarIcon` | `true` | show the menu bar item |
 | `pollSeconds` | `5` | poll interval; autosave runs every `autosaveEveryTicks` polls |
-| `debounceSeconds` | `4` | wait after a display event before restoring |
+| `debounceSeconds` | `1` | wait after a display event before restoring |
 | `ignoreBundleIDs` | `["com.apple.finder"]` | apps never touched |
 
 Layouts live in `layouts/<fingerprint>.json` next to it; log is `~/Library/Logs/LayoutKeeper.log`.
@@ -149,9 +145,11 @@ that need it are executed by the daemon.
   to their Space (within 30 minutes of the restore).
 - A window whose app enforces its own size is moved to the saved position and keeps that size.
 - Full-screen windows are left alone.
-- Desktops are moved by driving Mission Control (there is no API for it without disabling SIP), so
-  Mission Control flashes open for a few seconds after a monitor is connected. Desktops that did not
-  exist when the layout was saved come back empty.
+- macOS gives a reconnected monitor one fresh desktop and leaves its old ones on the other display.
+  Apps go to the desktop in the same position on their monitor; if the monitor now has fewer desktops
+  than before, the apps of the missing ones land on its last desktop, and the old desktops stay behind
+  empty until you remove them. Desktops cannot be created or moved without driving Mission Control;
+  `restoreDesktops` turns that on (it opens Mission Control for a few seconds after a reconnect).
 - Apps whose Accessibility tree is disabled (some Electron apps until they are focused once) are
   skipped until they become reachable.
 - Browser/Electron windows are matched by title, size and order; a fully re-arranged set of

@@ -10,8 +10,9 @@ enum SelfTest {
         func w(_ bid: String, _ name: String, _ d: DisplayInfo, _ desktop: Int, _ r: Rect) -> WindowRecord {
             WindowRecord(bundleID: bid, appName: name, title: name, displayKey: d.key, rel: r,
                          abs: Rect(x: r.x + d.frame.x, y: r.y + d.frame.y, w: r.w, h: r.h), minimized: false, index: 0,
-                         windowID: nil, space: nil, desktop: desktop, lastSeen: Date(), stale: nil)
+                         windowID: nil, space: nil, desktop: desktop, lastSeen: Date(), stale: nil, spaceKey: "demo-\(desktop)")
         }
+        let desktops = [laptop.key: ["demo-2", "demo-4"], big.key: ["demo-1", "demo-3"]]
         return Layout(fingerprint: "demo", label: "Built-in Display + Studio Display", displays: [laptop, big], savedAt: Date(), windows: [
             w("com.apple.Safari", "Safari", big, 1, Rect(x: 0, y: 30, w: 1500, h: 1410)),
             w("com.apple.Notes", "Notes", big, 1, Rect(x: 1500, y: 30, w: 1060, h: 700)),
@@ -21,7 +22,7 @@ enum SelfTest {
             w("com.apple.dt.Xcode", "Xcode", big, 3, Rect(x: 1280, y: 30, w: 1280, h: 1410)),
             w("com.apple.Music", "Music", laptop, 4, Rect(x: 264, y: 120, w: 1200, h: 840)),
             w("com.apple.MobileSMS", "Messages", laptop, 4, Rect(x: 900, y: 300, w: 760, h: 700)),
-        ])
+        ], desktops: desktops)
     }
 
     static func run() -> Bool {
@@ -152,15 +153,25 @@ enum SelfTest {
         check(Restore.onScreen(peek, displays: displays) == peek, "a window hanging off the edge with its title bar reachable is left alone")
 
         // which desktop an app goes back to
-        let spaces: [UInt64: (key: String, display: String, userDesktop: Bool)] = [5: ("A", "d1", true), 6: ("B", "d1", true), 7: ("F", "d1", false)]
+        func sp(_ id: UInt64, _ key: String) -> PrivateAPI.Space { PrivateAPI.Space(id: id, key: key, userDesktop: true) }
+        let was = ["builtin-1": ["A", "B"], "lg-1": ["C", "D"]]
+        let same = ["builtin-1": [sp(5, "A"), sp(6, "B")], "lg-1": [sp(8, "C"), sp(9, "D")]]
         func on(_ key: String?, space: UInt64? = nil) -> WindowRecord { var r = mk("b", "w", id: 1); r.spaceKey = key; r.space = space; return r }
-        check(Restore.homeSpace([on("A"), on("A")], spaceIndex: spaces) == 5, "an app saved on one desktop goes back to it")
-        check(Restore.homeSpace([on("A"), on("B")], spaceIndex: spaces) == nil, "an app spread over desktops is left alone")
-        check(Restore.homeSpace([on("gone")], spaceIndex: spaces) == nil, "a desktop that no longer exists is not guessed")
-        check(Restore.homeSpace([on("F")], spaceIndex: spaces) == nil, "full-screen Spaces are never a target")
-        check(Restore.homeSpace([on(nil, space: 6)], spaceIndex: spaces) == 6, "records from before desktop UUIDs fall back to the id within the same boot")
+        func home(_ recs: [WindowRecord], _ now: [String: [PrivateAPI.Space]]) -> UInt64? { Restore.homeSpace(recs, savedDesktops: was, current: now) }
+        check(home([on("A"), on("A")], same) == 5, "an app saved on one desktop goes back to it")
+        check(home([on("A"), on("B")], same) == nil, "an app spread over desktops is left alone")
+        check(home([on("gone")], same) == nil, "a desktop that no longer exists is not guessed")
+        check(home([on(nil, space: 6)], same) == 6, "records from before desktop UUIDs fall back to the id within the same boot")
         var otherBoot = on(nil, space: 6); otherBoot.boot = 1
-        check(Restore.homeSpace([otherBoot], spaceIndex: spaces) == nil, "a Space id from another boot is ignored")
+        check(home([otherBoot], same) == nil, "a Space id from another boot is ignored")
+        // after a reconnect: the LG's desktops are parked on the laptop and the LG has one fresh desktop
+        let parked = ["builtin-1": [sp(5, "A"), sp(6, "B"), sp(8, "C"), sp(9, "D")], "lg-1": [sp(20, "fresh")]]
+        check(home([on("C")], parked) == 20, "an app goes to the desktop in the same position on its monitor, not to where macOS parked the old one")
+        check(home([on("D")], parked) == 20, "a monitor with fewer desktops than before gets the app on its last one")
+        check(home([on("B")], parked) == 6, "desktops that stayed on their monitor are used as they are")
+        let two = ["builtin-1": [sp(5, "A"), sp(6, "B")], "lg-1": [sp(20, "fresh"), sp(21, "fresh2")]]
+        check(home([on("D")], two) == 21, "second desktop of a monitor maps to its second desktop")
+        check(home([on("C")], ["builtin-1": [sp(5, "A"), sp(8, "C")]]) == 8, "with its monitor gone, an app follows its desktop")
 
         // moving a window to another desktop is a change worth saving
         var deskA = mk("b", "w", id: 1); deskA.spaceKey = "A"
@@ -181,16 +192,26 @@ enum SelfTest {
         check(Store.load(fp) == nil, "store delete")
 
         // layout map geometry: scaled into the view, clipped to its display, filtered by desktop
-        var onD1 = rec; onD1.desktop = 1
-        var onD2 = rec; onD2.desktop = 2; onD2.rel = Rect(x: 0, y: 0, w: 2560, h: 1440)
-        let mapLayout = Layout(fingerprint: "x", label: "L", displays: displays, savedAt: Date(), windows: [onD1, onD2])
-        let g = LayoutGeometry(layout: mapLayout, filter: .all, in: CGRect(x: 0, y: 0, width: 430, height: 200), inset: 0)
+        var onD1 = rec; onD1.spaceKey = "C"
+        var onD2 = rec; onD2.spaceKey = "D"; onD2.rel = Rect(x: 0, y: 0, w: 2560, h: 1440)
+        var onLaptop = rec; onLaptop.spaceKey = "A"; onLaptop.displayKey = "builtin-1"; onLaptop.bundleID = "c"
+        let mapLayout = Layout(fingerprint: "x", label: "L", displays: displays, savedAt: Date(), windows: [onD1, onD2, onLaptop], desktops: was)
+        let box = CGRect(x: 0, y: 0, width: 430, height: 200)
+        let g = LayoutGeometry(layout: mapLayout, filter: .all, in: box, inset: 0)
         let lgRect = g.displays.first { $0.info.key == "lg-1" }!.rect
-        check(g.displays.allSatisfy { CGRect(x: 0, y: 0, width: 430, height: 200).insetBy(dx: -1, dy: -1).contains($0.rect) }, "map fits displays into the view")
-        check(g.items.count == 2 && g.items.allSatisfy { lgRect.insetBy(dx: -1, dy: -1).contains($0.rect) }, "map places windows on their display")
-        check(g.items.first?.rec.desktop == 2, "map draws larger windows first")
-        check(LayoutGeometry(layout: mapLayout, filter: .desktop(1), in: CGRect(x: 0, y: 0, width: 430, height: 200)).items.count == 1, "map filters by desktop")
-        check(DesktopFilter.present(in: mapLayout) == [.desktop(1), .desktop(2)], "desktops present are listed in order")
+        check(g.displays.allSatisfy { box.insetBy(dx: -1, dy: -1).contains($0.rect) }, "map fits displays into the view")
+        check(g.items.count == 3 && g.items.filter { $0.rec.displayKey == "lg-1" }.allSatisfy { lgRect.insetBy(dx: -1, dy: -1).contains($0.rect) }, "map places windows on their display")
+        check(g.items.first?.rec.spaceKey == "D", "map draws larger windows first")
+        let lg1 = Desk(displayKey: "lg-1", number: 1, spaceKey: "C"), lg2 = Desk(displayKey: "lg-1", number: 2, spaceKey: "D")
+        let b1 = Desk(displayKey: "builtin-1", number: 1, spaceKey: "A")
+        check(mapLayout.desks() == [b1, lg1, lg2], "desktops are numbered per display, main display first")
+        check(DesktopFilter.present(in: mapLayout) == [.desk(b1), .desk(lg1), .desk(lg2)], "desktops present are listed in order")
+        let one = LayoutGeometry(layout: mapLayout, filter: .desk(lg1), in: box)
+        check(one.items.count == 1 && one.displays.map(\.info.key) == ["lg-1"], "one desktop shows only its windows on its own display")
+        check(DesktopFilter.desk(lg2).title(in: mapLayout) == "Desktop 2 · LG" && DesktopFilter.desk(lg2).title(in: mapLayout, short: true) == "LG 2", "desktop titles name the display")
+        check(mapLayout.apps(on: b1).map(\.bundleID) == ["c"], "apps are listed per desktop")
+        var legacy = rec; legacy.spaceKey = nil; legacy.desktop = 3
+        check(mapLayout.desk(of: legacy)?.number == 3, "layouts from before per-display desktops keep their number")
 
         // desktops: after a reconnect macOS has piled the LG's desktops onto the laptop and made one fresh one
         let savedDesks = ["builtin-1": ["a", "b"], "lg-1": ["c", "d"]]

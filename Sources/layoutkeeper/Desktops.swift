@@ -2,9 +2,11 @@ import AppKit
 import ApplicationServices
 
 /// Desktops (Spaces) per monitor. When a monitor is unplugged macOS moves its desktops onto the remaining
-/// display and, when it comes back, gives it one fresh empty desktop instead of returning them. There is no
-/// API to move a Space to another display without disabling SIP, so the fix drives Mission Control through
-/// Accessibility: drag each desktop back to its monitor, add missing desktops, remove the empty extras.
+/// display and, when it comes back, gives it one fresh empty desktop instead of returning them. Restores
+/// do not need the old desktops back: apps go to the desktop in the same position on their monitor
+/// (`Restore.homeSpace`). Optionally (`restoreDesktops`, off by default: it is slow and takes over the
+/// screen) Mission Control is driven through Accessibility to drag each desktop back to its monitor, add
+/// missing desktops and remove the empty extras; there is no API for that without disabling SIP.
 enum Desktops {
     /// User desktops per display key, in "Desktop N" order. Full-screen spaces are left out.
     static func current(keysByUUID: [String: String]? = nil) -> [String: [String]] {
@@ -13,6 +15,17 @@ enum Desktops {
         for (uuid, spaces) in PrivateAPI.managedSpaces() {
             guard let dk = keys[uuid] else { continue }
             out[dk, default: []] += spaces.filter(\.userDesktop).map(\.key)
+        }
+        return out
+    }
+
+    /// The same, with the ids needed to move windows there.
+    static func currentSpaces() -> [String: [PrivateAPI.Space]] {
+        let keys = Displays.keysByUUID()
+        var out: [String: [PrivateAPI.Space]] = [:]
+        for (uuid, spaces) in PrivateAPI.managedSpaces() {
+            guard let dk = keys[uuid] else { continue }
+            out[dk, default: []] += spaces.filter(\.userDesktop)
         }
         return out
     }

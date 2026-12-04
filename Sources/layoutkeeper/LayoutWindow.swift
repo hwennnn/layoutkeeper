@@ -10,6 +10,7 @@ final class LayoutWindowController: NSWindowController, NSWindowDelegate, NSTabl
     private let closedToggle = NSButton(checkboxWithTitle: "Show closed apps", target: nil, action: nil)
     private var showClosed: Bool { closedToggle.state == .on }
     private let map = LayoutMapView()
+    private let board = DeskBoardView()
     private let table = NSTableView()
     private let info = NSTextField(labelWithString: "")
     private let restoreButton = NSButton(title: "Restore Now", target: nil, action: nil)
@@ -75,8 +76,19 @@ final class LayoutWindowController: NSWindowController, NSWindowDelegate, NSTabl
         mapBox.cornerRadius = 8
         mapBox.borderColor = .separatorColor
         mapBox.fillColor = .textBackgroundColor
-        mapBox.contentViewMargins = NSSize(width: 10, height: 10)
-        mapBox.contentView = map
+        mapBox.contentViewMargins = NSSize(width: 12, height: 12)
+        let stage = NSView()
+        for v in [map, board] as [NSView] {
+            v.frame = stage.bounds
+            v.autoresizingMask = [.width, .height]
+            stage.addSubview(v)
+        }
+        board.onSelect = { [weak self] f in
+            guard let self, let i = self.filters.firstIndex(of: f) else { return }
+            self.desktops.selectedSegment = i
+            self.filterChanged()
+        }
+        mapBox.contentView = stage
 
         for (id, title, width) in [("app", "App", 130.0), ("title", "Window", 210.0), ("display", "Display", 140.0),
                                    ("desktop", "Desktop", 56.0), ("frame", "Position", 130.0), ("state", "State", 110.0)] {
@@ -163,22 +175,26 @@ final class LayoutWindowController: NSWindowController, NSWindowDelegate, NSTabl
         filters = [.all] + (layout.map { DesktopFilter.present(in: $0, includeRemembered: showClosed) } ?? [])
         desktops.segmentCount = filters.count
         for (i, f) in filters.enumerated() {
-            let n = layout?.windows.filter { f.includes($0) && (showClosed || $0.stale != true) }.count ?? 0
-            desktops.setLabel(f == .all ? "All · \(n)" : "\(f.title) · \(n)", forSegment: i)
+            let n = layout.map { l in l.windows.filter { f.includes($0, in: l) && (showClosed || $0.stale != true) }.count } ?? 0
+            desktops.setLabel("\(layout.map { f.title(in: $0, short: true) } ?? "All") · \(n)", forSegment: i)
             desktops.setWidth(0, forSegment: i)
         }
         desktops.selectedSegment = filters.firstIndex(of: prev) ?? 0
         map.showRemembered = showClosed
         map.layout = layout
+        board.showRemembered = showClosed
+        board.saved = layout
         closedToggle.isEnabled = !(layout?.remembered.isEmpty ?? true)
         filterChanged()
 
-        let used = file?.preferred(pinnedFirst: watcher.config.preferPinned)?.pinned == true ? "pinned" : "remembered"
+        let usesPinned = file?.preferred(pinnedFirst: watcher.config.preferPinned)?.pinned == true
+        // Worth saying only when the layout on show is not the one restores use.
+        let other = usesPinned == (kind.selectedSegment == 0) ? "" : " · restores use the \(usesPinned ? "pinned" : "remembered") layout"
         if let l = layout {
             let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .short; f.doesRelativeDateFormatting = true
             let apps = Set(l.remembered.map(\.bundleID)).count
             info.stringValue = "Saved \(f.string(from: l.savedAt)) · \(l.open.count) windows"
-                + (apps > 0 ? " · \(apps) closed app\(apps == 1 ? "" : "s") remembered" : "") + " · restores use the \(used) layout"
+                + (apps > 0 ? " · \(apps) closed app\(apps == 1 ? "" : "s") remembered" : "") + other
                 + (isCurrent ? "" : " · not connected")
         } else {
             info.stringValue = "Nothing saved for this monitor set yet."
@@ -197,8 +213,14 @@ final class LayoutWindowController: NSWindowController, NSWindowDelegate, NSTabl
     @objc private func filterChanged() {
         let f = filters.indices.contains(desktops.selectedSegment) ? filters[desktops.selectedSegment] : .all
         map.filter = f
-        rows = (layout?.windows ?? []).filter { f.includes($0) && (showClosed || $0.stale != true) }
-            .sorted { ($0.desktop ?? .max, $0.appName, $0.index) < ($1.desktop ?? .max, $1.appName, $1.index) }
+        // All desktops drawn over each other is unreadable: show them side by side instead.
+        let side = f == .all && filters.count > 2
+        board.isHidden = !side
+        map.isHidden = side
+        let order = layout?.desks() ?? []
+        func rank(_ r: WindowRecord) -> Int { layout?.desk(of: r).flatMap(order.firstIndex(of:)) ?? .max }
+        rows = (layout.map { l in l.windows.filter { f.includes($0, in: l) && (showClosed || $0.stale != true) } } ?? [])
+            .sorted { (rank($0), $0.appName, $0.index) < (rank($1), $1.appName, $1.index) }
         table.reloadData()
     }
 
@@ -248,12 +270,12 @@ final class LayoutWindowController: NSWindowController, NSWindowDelegate, NSTabl
         case "app": cell.textField?.stringValue = r.appName; cell.imageView?.image = AppLook.icon(r.bundleID)
         case "title": cell.textField?.stringValue = r.title.isEmpty ? "—" : r.title
         case "display": cell.textField?.stringValue = names[r.displayKey] ?? "Disconnected display"
-        case "desktop": cell.textField?.stringValue = r.desktop.map(String.init) ?? "—"
+        case "desktop": cell.textField?.stringValue = layout?.desk(of: r).map { String($0.number) } ?? "—"
         case "frame": cell.textField?.stringValue = "\(Int(r.rel.w))×\(Int(r.rel.h)) @ \(Int(r.rel.x)),\(Int(r.rel.y))"
         default:
             cell.textField?.stringValue = r.stale == true ? "App not running" : (r.minimized ? "Minimized" : "Open")
         }
-        cell.toolTip = WindowText.describe(r)
+        cell.toolTip = WindowText.describe(r, in: layout)
         return cell
     }
 

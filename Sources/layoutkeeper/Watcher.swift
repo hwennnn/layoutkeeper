@@ -36,6 +36,8 @@ final class Watcher {
     /// The displays were off (asleep, lid closed); when they come back windows may have been shuffled.
     private var dark = false
     private var woke = false
+    private var displayCount = 0
+    private var wakeGrace = false
 
     func run() {
         signal(SIGUSR1, SIG_IGN); signal(SIGUSR2, SIG_IGN)   // CLI may signal us before we are ready
@@ -72,6 +74,7 @@ final class Watcher {
     private func start() {
         let displays = Displays.current()
         currentFP = Displays.fingerprint(displays)
+        displayCount = displays.count
         Log.info("monitor set: \(Displays.label(displays)) [\(currentFP)]")
         windowCounts = WindowList.counts()
         Store.removeEmptySets()
@@ -165,6 +168,16 @@ final class Watcher {
         let displays = Displays.current()
         if displays.isEmpty { goDark(); return }
         let fp = Displays.fingerprint(displays)
+        // Right after waking, external monitors take a few seconds to show up. Restoring for the laptop alone
+        // and again when they arrive would shuffle every window twice, so give them a moment, once.
+        if woke, !wakeGrace, fp != currentFP, displays.count < displayCount {
+            wakeGrace = true
+            Log.info("woke up with fewer monitors than before; giving the others a moment")
+            settleTimer = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) { [weak self] _ in self?.settle() }
+            return
+        }
+        wakeGrace = false
+        displayCount = displays.count
         if fp != currentFP {
             Log.info("monitor set changed: [\(currentFP)] -> \(Displays.label(displays)) [\(fp)]")
             currentFP = fp
@@ -204,7 +217,7 @@ final class Watcher {
         var pass = 0, calm = 0, waits = 0
         init(gen: Int, reason: String) { self.gen = gen; self.reason = reason }
     }
-    private static let restoreGaps: [TimeInterval] = [3, 5, 8, 12, 15, 20, 30]
+    private static let restoreGaps: [TimeInterval] = [2, 4, 8, 12, 15, 20, 30]
 
     private func restoreStep(_ run: RestoreRun) {
         guard run.gen == restoreGen else { return }
@@ -287,9 +300,10 @@ final class Watcher {
         }
         let (layout, isPinned) = chosen
         suspendUntil = max(suspendUntil, Date().addingTimeInterval(3))
+        let began = Date()
         let r = Restore.apply(layout, config: config, launchMissing: config.launchMissingApps && !quiet, toDesktops: true)
         if !quiet || r.moved > 0 || r.failed > 0 || !r.respaced.isEmpty {
-            var details = ["After: \(reason)", r.short]
+            var details = ["After: \(reason)", r.short + String(format: " · took %.1f s", Date().timeIntervalSince(began))]
             if let borrowedFrom { details.append("First time on these monitors: used the layout from \(borrowedFrom)") }
             if !r.waiting.isEmpty { details.append("Waiting for you to visit their desktop: " + Self.names(r.waiting)) }
             if !r.missingNames.isEmpty { details.append("Not running: " + r.missingNames.joined(separator: ", ")) }
@@ -408,20 +422,23 @@ final class Watcher {
         guard config.placeOnLaunch, !paused, !config.ignoreBundleIDs.contains(bid), layoutForPlacement(bid) != nil else { return }
         placementTimers[bid]?.forEach { $0.invalidate() }
         Log.info("\(bid) \(reason); will place its windows")
-        var done = false
-        let delays: [TimeInterval] = [1.5, 4, 8, 15]
+        // Apps often move their own windows a moment after opening them, so one good pass is not the end:
+        // keep checking until the windows were found in place twice in a row.
+        var calm = 0, logged = false
+        let delays: [TimeInterval] = [0.7, 2, 4, 8, 15]
         placementTimers[bid] = delays.map { delay in
             Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-                guard let self, !done, !self.paused, !self.restoring, !Session.locked else { return }
+                guard let self, calm < 2, !self.paused, !self.restoring, !Session.locked else { return }
                 // Read the layout now, not when the app launched: it may have been saved again since.
                 guard let layout = self.layoutForPlacement(bid) else { return }
                 let r = Restore.apply(layout, config: self.config, onlyBundle: bid)
                 if r.moved > 0 || r.alreadyInPlace > 0 {
-                    done = true
-                    Log.info("placed \(bid): \(r.summary)")
+                    calm = r.moved == 0 ? calm + 1 : 0
+                    if r.moved > 0 || !logged { Log.info("placed \(bid): \(r.summary)") }
+                    logged = true
                     self.windowCounts = WindowList.counts()
                     self.lastDigest = ""
-                } else if delay == delays.last {
+                } else if delay == delays.last, !logged {
                     Log.info("\(bid): no window to place (\(r.failed > 0 ? "it would not move" : "none reachable"))")
                 }
             }
@@ -518,7 +535,9 @@ final class Watcher {
         case "inventory":
             return Debug.inventory()
         case "open":
-            let d = c.args.first.flatMap(Int.init).map { DesktopFilter.desktop($0) }
+            // N: the Nth desktop that has windows, in the order the menu lists them.
+            let desks = Store.load(currentFP)?.preferred(pinnedFirst: config.preferPinned)?.layout.desks(includeRemembered: false) ?? []
+            let d = c.args.first.flatMap(Int.init).flatMap { desks.indices.contains($0 - 1) ? DesktopFilter.desk(desks[$0 - 1]) : nil }
             if menuBar == nil { menuBar = MenuBar(watcher: self) }
             menuBar?.showLayouts(desktop: d)
             return "Opened the Layouts window"

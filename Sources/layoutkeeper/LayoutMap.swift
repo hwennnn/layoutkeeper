@@ -2,29 +2,35 @@ import AppKit
 
 /// Which windows of a layout to show: everything, one desktop, or windows whose desktop is unknown.
 enum DesktopFilter: Hashable {
-    case all, desktop(Int), unknown
+    case all, desk(Desk), unknown
 
-    func includes(_ r: WindowRecord) -> Bool {
+    func includes(_ r: WindowRecord, in layout: Layout) -> Bool {
         switch self {
         case .all: return true
-        case .desktop(let n): return r.desktop == n
-        case .unknown: return r.desktop == nil
+        case .desk(let d): return layout.desk(of: r) == d
+        case .unknown: return layout.desk(of: r) == nil
         }
     }
 
-    var title: String {
+    /// "Desktop 2", with the display when the layout has several ("Desktop 2 · Studio Display", short: "Studio 2").
+    func title(in layout: Layout, short: Bool = false) -> String {
         switch self {
-        case .all: return "All Desktops"
-        case .desktop(let n): return "Desktop \(n)"
-        case .unknown: return "Unknown Desktop"
+        case .all: return short ? "All" : "All Desktops"
+        case .unknown: return short ? "Other" : "Other Windows"
+        case .desk(let d):
+            guard layout.displays.count > 1, let name = layout.displays.first(where: { $0.key == d.displayKey })?.name else { return "Desktop \(d.number)" }
+            if !short { return "Desktop \(d.number) · \(name)" }
+            func first(_ s: String) -> String { String(s.split(separator: " ").first ?? Substring(s)) }
+            let unique = layout.displays.filter { first($0.name) == first(name) }.count == 1
+            return "\(unique ? first(name) : name) \(d.number)"
         }
     }
 
-    /// Filters that have at least one window, in desktop order.
+    /// Filters that have at least one window: display by display, in desktop order.
     static func present(in layout: Layout, includeRemembered: Bool = true) -> [DesktopFilter] {
         let windows = includeRemembered ? layout.windows : layout.open
-        var out = Set(windows.compactMap(\.desktop)).sorted().map { DesktopFilter.desktop($0) }
-        if windows.contains(where: { $0.desktop == nil }) { out.append(.unknown) }
+        var out = layout.desks(includeRemembered: includeRemembered).map { DesktopFilter.desk($0) }
+        if windows.contains(where: { layout.desk(of: $0) == nil }) { out.append(.unknown) }
         return out
     }
 }
@@ -37,7 +43,10 @@ struct LayoutGeometry {
     let items: [Item]
 
     init(layout: Layout, filter: DesktopFilter, in bounds: CGRect, inset: CGFloat = 4, includeRemembered: Bool = true) {
-        let union = layout.displays.reduce(CGRect.null) { $0.union($1.frame.cg) }
+        // One desktop lives on one display: show just that display, as large as it fits.
+        var shown = layout.displays
+        if case .desk(let d) = filter, let only = layout.displays.first(where: { $0.key == d.displayKey }) { shown = [only] }
+        let union = shown.reduce(CGRect.null) { $0.union($1.frame.cg) }
         guard !union.isNull, union.width > 0, union.height > 0 else { displays = []; items = []; return }
         let s = min((bounds.width - 2 * inset) / union.width, (bounds.height - 2 * inset) / union.height)
         let ox = bounds.minX + (bounds.width - union.width * s) / 2
@@ -46,12 +55,14 @@ struct LayoutGeometry {
             CGRect(x: ox + (r.minX - union.minX) * s, y: oy + (r.minY - union.minY) * s, width: r.width * s, height: r.height * s)
         }
         let byKey = Dictionary(layout.displays.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
-        displays = layout.displays.map { ($0, map($0.frame.cg).integral) }
-        items = layout.windows.filter { filter.includes($0) && !$0.minimized && (includeRemembered || $0.stale != true) }.compactMap { rec in
+        displays = shown.map { ($0, map($0.frame.cg).integral) }
+        let area = map(union)
+        items = layout.windows.filter { filter.includes($0, in: layout) && !$0.minimized && (includeRemembered || $0.stale != true) }.compactMap { rec in
             let d = byKey[rec.displayKey]
             let frame = d.map { rec.rel.cg.offsetBy(dx: $0.frame.x, dy: $0.frame.y) } ?? rec.abs.cg
             var r = map(frame)
             if let d { r = r.intersection(map(d.frame.cg)) }
+            r = r.intersection(area)
             return r.isNull || r.width < 1 || r.height < 1 ? nil : Item(rec: rec, rect: r)
         }.sorted { $0.rect.width * $0.rect.height > $1.rect.width * $1.rect.height }
     }
@@ -89,6 +100,8 @@ final class LayoutMapView: NSView, NSViewToolTipOwner {
     var filter: DesktopFilter = .all { didSet { needsDisplay = true; rebuildToolTips() } }
     /// Draw display names and app names (off for small thumbnails).
     var showLabels = true
+    /// Draw the display name on each display (off where a caption already says it).
+    var showDisplayNames = true
     /// Also draw (dashed) where closed apps were last seen.
     /// Stronger outline, for the desktop on screen right now.
     var highlighted = false
@@ -133,7 +146,7 @@ final class LayoutMapView: NSView, NSViewToolTipOwner {
         }
 
         // Display names last, on a pill, so windows never cover them.
-        if showLabels && !small {
+        if showLabels && showDisplayNames && !small {
             for (info, r) in g.displays {
                 let text = info.name + (info.isMain ? " (main)" : "")
                 let w = min((text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium)]).width + 14, r.width - 12)
@@ -156,6 +169,8 @@ final class LayoutMapView: NSView, NSViewToolTipOwner {
         var placed: [CGRect] = []
         for cl in clusters {
             let r = cl.map(\.rect).min { $0.width * $0.height < $1.width * $1.height }!
+            // Names may spread over the largest window of the stack; icons stay inside the smallest.
+            let wide = cl.map(\.rect).max { $0.width < $1.width }!
             var seen = Set<String>()
             let all = cl.reversed().filter { seen.insert($0.rec.bundleID).inserted }
             let side = min(small ? 20 : 36, r.height * 0.55, max((r.width - 8) / CGFloat(all.count) - 3, small ? 10 : 20))
@@ -181,7 +196,8 @@ final class LayoutMapView: NSView, NSViewToolTipOwner {
                 x += side + 3
             }
             if nameH > 0 {
-                label(apps.map(\.rec.appName).joined(separator: ", "), in: CGRect(x: r.minX + 4, y: y + side + 2, width: r.width - 8, height: nameH),
+                let half = min(r.midX - wide.minX, wide.maxX - r.midX) - 4
+                label(apps.map(\.rec.appName).joined(separator: ", "), in: CGRect(x: r.midX - half, y: y + side + 2, width: half * 2, height: nameH),
                       size: 11, color: .labelColor, align: .center)
             }
         }
@@ -214,7 +230,7 @@ final class LayoutMapView: NSView, NSViewToolTipOwner {
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
                        userData data: UnsafeMutableRawPointer?) -> String {
         guard let it = geometry?.item(at: point) else { return "" }
-        return WindowText.describe(it.rec)
+        return WindowText.describe(it.rec, in: layout)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -225,69 +241,171 @@ final class LayoutMapView: NSView, NSViewToolTipOwner {
 }
 
 enum WindowText {
-    static func describe(_ r: WindowRecord) -> String {
+    static func describe(_ r: WindowRecord, in layout: Layout? = nil) -> String {
         var s = r.appName
         if !r.title.isEmpty && r.title != r.appName { s += " — \(r.title)" }
         s += "\n\(Int(r.rel.w))×\(Int(r.rel.h)) at \(Int(r.rel.x)),\(Int(r.rel.y))"
-        if let d = r.desktop { s += " · Desktop \(d)" }
+        if let d = layout?.desk(of: r)?.number ?? r.desktop { s += " · Desktop \(d)" }
         if r.minimized { s += " · minimized" }
         if r.stale == true { s += " · app not running (remembered)" }
         return s
     }
 }
 
-/// A grid of per-desktop thumbnails with captions; used in the menu.
-final class DesktopGridView: NSView {
-    /// Width of the thumbnail area; the columns share it, so the menu is the same width for any number of desktops.
-    static let contentWidth: CGFloat = 416
-    static let gap: CGFloat = 10
-    static let caption: CGFloat = 16
-    static let margin: CGFloat = 14
+/// One desktop in the menu: a thumbnail of its display and the apps on it. Click to open it in the Layouts window.
+final class DeskRowView: NSView {
+    static let width: CGFloat = 330
+    private let onClick: () -> Void
+    private var hover = false { didSet { needsDisplay = true } }
 
-    init(layout: Layout, onSelect: @escaping (DesktopFilter) -> Void) {
-        let filters = DesktopFilter.present(in: layout, includeRemembered: false)
-        let union = layout.displays.reduce(CGRect.null) { $0.union($1.frame.cg) }
-        let aspect = union.isNull || union.width == 0 ? 0.5 : min(max(union.height / union.width, 0.3), 0.8)
-        // 1-3 desktops in one row, 4 as 2x2, more in rows of three: no orphan thumbnail on its own row.
-        let cols = filters.count <= 3 ? max(filters.count, 2) : (filters.count == 4 ? 2 : 3)
-        let thumbW = ((Self.contentWidth - CGFloat(cols - 1) * Self.gap) / CGFloat(cols)).rounded(.down)
-        let thumbH = (thumbW * aspect).rounded()
-        let rows = (filters.count + cols - 1) / cols
-        let height = CGFloat(rows) * (thumbH + Self.caption + Self.gap) + 4
-        super.init(frame: NSRect(x: 0, y: 0, width: Self.margin * 2 + Self.contentWidth, height: height))
-        let onScreen = Set(PrivateAPI.visibleSpaces.compactMap(PrivateAPI.desktopNumber(of:)))
+    init(layout: Layout, desk: Desk, current: Bool, onClick: @escaping () -> Void) {
+        self.onClick = onClick
+        let display = layout.displays.first { $0.key == desk.displayKey }
+        let aspect = display.map { min(max($0.frame.h / max($0.frame.w, 1), 0.4), 0.75) } ?? 0.6
+        let thumbW: CGFloat = 68, thumbH = (thumbW * aspect).rounded()
+        let h = max(thumbH + 12, 48)
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.width, height: h))
+        autoresizingMask = [.width]
 
-        for (i, f) in filters.enumerated() {
-            let col = i % cols, row = i / cols
-            let x = Self.margin + CGFloat(col) * (thumbW + Self.gap)
-            var current = false
-            if case .desktop(let n) = f { current = onScreen.contains(n) }
-            let yTop = CGFloat(row) * (thumbH + Self.caption + Self.gap) + 4
-            let map = LayoutMapView(frame: NSRect(x: x, y: height - yTop - thumbH, width: thumbW, height: thumbH))
-            map.showLabels = false
-            map.highlighted = current
-            map.showRemembered = false
-            map.layout = layout
-            map.filter = f
-            map.onClick = { onSelect(f) }
-            map.toolTip = Self.tooltip(layout, f)
-            addSubview(map)
+        let map = LayoutMapView(frame: NSRect(x: 16, y: ((h - thumbH) / 2).rounded(), width: thumbW, height: thumbH))
+        map.showLabels = false
+        map.showRemembered = false
+        map.highlighted = current
+        map.layout = layout
+        map.filter = .desk(desk)
+        addSubview(map)
 
-            let n = layout.open.filter { f.includes($0) }.count
-            let cap = NSTextField(labelWithString: "\(f.title) · \(n) window\(n == 1 ? "" : "s")")
-            cap.font = .systemFont(ofSize: 11, weight: current ? .semibold : .regular)
-            cap.textColor = current ? .labelColor : .secondaryLabelColor
-            cap.alignment = .center
-            cap.frame = NSRect(x: x, y: height - yTop - thumbH - Self.caption, width: thumbW, height: Self.caption - 2)
-            addSubview(cap)
+        let apps = layout.apps(on: desk).map(\.appName)
+        let x = map.frame.maxX + 11, w = Self.width - x - 16
+        let title = NSTextField(labelWithString: "Desktop \(desk.number)")
+        title.font = .systemFont(ofSize: 13, weight: current ? .semibold : .regular)
+        title.frame = NSRect(x: x, y: (h / 2).rounded(), width: w, height: 17)
+        title.autoresizingMask = [.width]
+        addSubview(title)
+
+        let names = NSTextField(labelWithString: apps.joined(separator: ", "))
+        names.font = .systemFont(ofSize: 11)
+        names.textColor = .secondaryLabelColor
+        names.lineBreakMode = .byTruncatingTail
+        names.frame = NSRect(x: x, y: (h / 2).rounded() - 16, width: w, height: 15)
+        names.autoresizingMask = [.width]
+        addSubview(names)
+
+        if current {
+            let now = NSTextField(labelWithString: "on screen")
+            now.font = .systemFont(ofSize: 10, weight: .medium)
+            now.textColor = .tertiaryLabelColor
+            now.alignment = .right
+            now.frame = NSRect(x: Self.width - 16 - 70, y: (h / 2).rounded() + 1, width: 70, height: 14)
+            now.autoresizingMask = [.minXMargin]
+            addSubview(now)
         }
+        toolTip = apps.joined(separator: ", ") + "\nClick to see this desktop in the Layouts window"
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    private static func tooltip(_ layout: Layout, _ f: DesktopFilter) -> String {
-        let names = layout.open.filter { f.includes($0) }.map(\.appName)
-        var seen = Set<String>()
-        return names.filter { seen.insert($0).inserted }.joined(separator: ", ") + "\nClick to see this desktop in the Layouts window"
+    /// The whole row is one target.
+    override func hitTest(_ point: NSPoint) -> NSView? { frame.contains(point) ? self : nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) { hover = true }
+    override func mouseExited(with event: NSEvent) { hover = false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard hover else { return }
+        NSColor.labelColor.withAlphaComponent(0.08).setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 1), xRadius: 6, yRadius: 6).fill()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        enclosingMenuItem?.menu?.cancelTracking()
+        onClick()
+    }
+
+    /// Displays that have desktops to list, each with its rows' desktops. Shared by the menu and `render --menu`.
+    static func sections(_ layout: Layout) -> [(title: String, desks: [Desk])] {
+        let desks = layout.desks(includeRemembered: false)
+        var out = layout.orderedDisplays.map { d in (d.name, desks.filter { $0.displayKey == d.key }) }
+        let known = Set(layout.displays.map(\.key))
+        out.append(("Other Displays", desks.filter { !known.contains($0.displayKey) }))
+        return out.filter { !$0.1.isEmpty }.map { (title: $0.0, desks: $0.1) }
+    }
+
+    /// The desktop list as one view, the way the menu shows it (for screenshots).
+    static func preview(_ layout: Layout) -> NSView {
+        var views: [NSView] = []
+        for (i, s) in sections(layout).enumerated() {
+            let head = NSTextField(labelWithString: s.title)
+            head.font = .systemFont(ofSize: 11, weight: .semibold)
+            head.textColor = .secondaryLabelColor
+            let box = NSView(frame: NSRect(x: 0, y: 0, width: width, height: i == 0 ? 24 : 30))
+            head.frame = NSRect(x: 16, y: 4, width: width - 32, height: 15)
+            box.addSubview(head)
+            views.append(box)
+            views += s.desks.enumerated().map { j, d in DeskRowView(layout: layout, desk: d, current: j == 0) {} }
+        }
+        let total = views.reduce(8) { $0 + $1.frame.height }
+        let out = NSView(frame: NSRect(x: 0, y: 0, width: width, height: total))
+        var y = total - 4
+        for v in views { y -= v.frame.height; v.setFrameOrigin(NSPoint(x: 0, y: y)); out.addSubview(v) }
+        return out
+    }
+}
+
+/// Every desktop of a layout as a card: its display with the windows on it. "All" in the Layouts window.
+final class DeskBoardView: NSView {
+    var saved: Layout? { didSet { rebuild() } }
+    var showRemembered = false { didSet { rebuild() } }
+    var onSelect: ((DesktopFilter) -> Void)?
+    private var cards: [(title: NSTextField, map: LayoutMapView)] = []
+
+    override var isFlipped: Bool { true }
+
+    private func rebuild() {
+        subviews.forEach { $0.removeFromSuperview() }
+        cards = []
+        guard let layout = saved else { return }
+        let visible = PrivateAPI.visibleSpaceKeys
+        for f in DesktopFilter.present(in: layout, includeRemembered: showRemembered) {
+            var current = false
+            if case .desk(let d) = f { current = visible.contains(d.spaceKey) }
+            let title = NSTextField(labelWithString: f.title(in: layout) + (current ? "  ·  on screen" : ""))
+            title.font = .systemFont(ofSize: 12, weight: current ? .semibold : .medium)
+            title.textColor = current ? .labelColor : .secondaryLabelColor
+            title.lineBreakMode = .byTruncatingTail
+            title.alignment = .center
+            let map = LayoutMapView()
+            map.showDisplayNames = false
+            map.showRemembered = showRemembered
+            map.highlighted = current
+            map.layout = layout
+            map.filter = f
+            map.onClick = { [weak self] in self?.onSelect?(f) }
+            addSubview(title)
+            addSubview(map)
+            cards.append((title, map))
+        }
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        guard !cards.isEmpty else { return }
+        let cols = cards.count == 1 ? 1 : (cards.count <= 4 ? 2 : 3)
+        let rows = (cards.count + cols - 1) / cols
+        let gap: CGFloat = 16, cap: CGFloat = 22
+        let w = ((bounds.width - CGFloat(cols - 1) * gap) / CGFloat(cols)).rounded(.down)
+        let h = ((bounds.height - CGFloat(rows - 1) * gap) / CGFloat(rows)).rounded(.down)
+        for (i, c) in cards.enumerated() {
+            let x = CGFloat(i % cols) * (w + gap), y = CGFloat(i / cols) * (h + gap)
+            c.title.frame = NSRect(x: x + 4, y: y, width: w - 8, height: 16)
+            c.map.frame = NSRect(x: x, y: y + cap, width: w, height: max(h - cap, 10))
+        }
     }
 }

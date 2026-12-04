@@ -70,8 +70,35 @@ enum Restore {
 
         // Apps that had windows when the layout was saved; apps only remembered from earlier are not "missing".
         let open = Set(saved.filter { $0.value.contains { $0.element.stale != true } }.keys)
-        var apps = AX.apps(ignore: Set(config.ignoreBundleIDs), only: onlyBundle, retryAfter: 2)
-        var running = Set(apps.map(\.bundleID))
+        var real = Dictionary(grouping: WindowList.real(), by: \.pid)
+        let spaceIndex = PrivateAPI.spaceIndex()
+        // Desktops first, every app in one step and before any app is asked anything: this part is instant
+        // and does not depend on apps answering.
+        func respace() {
+            guard toDesktops, config.moveWindowsToDesktops, onlyIndices == nil else { return }
+            let now = Desktops.currentSpaces()
+            var moves: [(pid: pid_t, space: UInt64)] = []
+            var names: [String] = []
+            for ra in NSWorkspace.shared.runningApplications where ra.activationPolicy == .regular && !ra.isTerminated {
+                guard let bid = ra.bundleIdentifier, !config.ignoreBundleIDs.contains(bid), let recs = saved[bid],
+                      let target = homeSpace(recs.map(\.element), savedDesktops: layout.desktops, current: now) else { continue }
+                let mine = real[ra.processIdentifier] ?? []
+                // Only when every window sits on an ordinary desktop: full-screen windows own their Space.
+                guard !mine.isEmpty, mine.allSatisfy({ spaceIndex[$0.space]?.userDesktop == true }),
+                      mine.contains(where: { $0.space != target }) else { continue }
+                moves.append((ra.processIdentifier, target))
+                names.append(ra.localizedName ?? bid)
+            }
+            guard !moves.isEmpty else { return }
+            result.respaced += names
+            if !dryRun, PrivateAPI.moveApps(moves) {
+                Log.info("moved back to their desktop: \(names.joined(separator: ", "))")
+                real = Dictionary(grouping: WindowList.real(), by: \.pid)
+            }
+        }
+        respace()
+        let ignore = Set(config.ignoreBundleIDs)
+        var running = Set(AX.candidates(ignore: ignore, only: onlyBundle).compactMap(\.bundleIdentifier))
 
         if launchMissing && !dryRun {
             for bid in open.sorted() where !running.contains(bid) {
@@ -87,37 +114,24 @@ enum Restore {
                 let deadline = Date().addingTimeInterval(20)
                 while Date() < deadline {
                     RunLoop.current.run(until: Date().addingTimeInterval(1))
-                    apps = AX.apps(ignore: Set(config.ignoreBundleIDs), only: onlyBundle)
+                    let apps = result.launched.flatMap { AX.apps(ignore: ignore, only: $0) }
                     let ready = result.launched.allSatisfy { bid in apps.first { $0.bundleID == bid }?.windows.isEmpty == false }
                     if ready { break }
                 }
                 RunLoop.current.run(until: Date().addingTimeInterval(1))
-                apps = AX.apps(ignore: Set(config.ignoreBundleIDs), only: onlyBundle)
-                running = Set(apps.map(\.bundleID))
+                real = Dictionary(grouping: WindowList.real(), by: \.pid)
+                respace()
+                running = Set(AX.candidates(ignore: ignore, only: onlyBundle).compactMap(\.bundleIdentifier))
             }
         }
 
-        var real = Dictionary(grouping: WindowList.real(), by: \.pid)
         let visibleSpaces = PrivateAPI.visibleSpaces
-        let spaceIndex = PrivateAPI.spaceIndex()
         let displayOfUUID = Displays.keysByUUID()
-        for var app in apps {
-            guard let recs = saved[app.bundleID] else { continue }
+        // App by app, read and place straight away: one that is slow to answer delays only itself.
+        for ra in AX.candidates(ignore: ignore, only: onlyBundle) {
+            guard let recs = saved[ra.bundleIdentifier ?? ""] else { continue }
+            let app = AX.read(ra, retryAfter: 2)
             if !app.answered, recs.contains(where: { $0.element.stale != true }) { result.busy.append(app.name) }
-            if toDesktops && config.moveWindowsToDesktops && onlyIndices == nil,
-               let target = homeSpace(recs.map(\.element), spaceIndex: spaceIndex) {
-                let mine = real[app.app.processIdentifier] ?? []
-                // Only when every window sits on an ordinary desktop: full-screen windows own their Space.
-                if !mine.isEmpty, mine.allSatisfy({ spaceIndex[$0.space]?.userDesktop == true }), mine.contains(where: { $0.space != target }) {
-                    result.respaced.append(app.name)
-                    if !dryRun, PrivateAPI.moveApp(pid: app.app.processIdentifier, toSpace: target) {
-                        Log.info("\(app.name): moved back to its desktop")
-                        usleep(250_000)
-                        real = Dictionary(grouping: WindowList.real(), by: \.pid)
-                        if let fresh = AX.apps(ignore: [], only: app.bundleID).first(where: { $0.app.processIdentifier == app.app.processIdentifier }) { app = fresh }
-                    }
-                }
-            }
             let current = app.windows.filter { !$0.fullscreen }
             let pairs = matchIndices(saved: recs.map(\.element), current: current)
             // Records left over: as many as the app has windows we could not reach are waiting for their window;
@@ -182,19 +196,34 @@ enum Restore {
         return rec.abs.cg
     }
 
-    /// The one desktop all of an app's saved windows were on, if it still exists. Apps spread over several
-    /// desktops are left alone: the system call moves all of an app's windows together.
-    static func homeSpace(_ recs: [WindowRecord], spaceIndex: [UInt64: (key: String, display: String, userDesktop: Bool)]) -> UInt64? {
+    /// The desktop an app belongs on now, when all its saved windows were on one desktop. Apps spread over
+    /// several desktops are left alone: the system call moves all of an app's windows together.
+    ///
+    /// The saved desktop itself is used while it is still on its monitor. After a reconnect it often is
+    /// not (macOS parks a monitor's desktops on another display and hands the monitor a fresh one); then
+    /// the desktop in the same position on that monitor is used, or its last one if it has fewer now.
+    /// - savedDesktops: user desktops per display key when the layout was saved, in "Desktop N" order.
+    /// - current: the same for now, with ids (`Desktops.currentSpaces`).
+    static func homeSpace(_ recs: [WindowRecord], savedDesktops: [String: [String]]?, current: [String: [PrivateAPI.Space]]) -> UInt64? {
         let live = recs.filter { $0.stale != true }
-        let use = live.isEmpty ? recs : live
         var ids = Set<UInt64>()
-        for r in use {
-            if let key = r.spaceKey, let hit = spaceIndex.first(where: { $0.value.key == key }) { ids.insert(hit.key) }
-            else if r.spaceKey == nil, r.boot == Boot.id, let s = r.space, spaceIndex[s] != nil { ids.insert(s) }
-            else { return nil }   // a window whose desktop is gone or unknown: do not guess
+        for r in live.isEmpty ? recs : live {
+            guard let key = r.spaceKey else {
+                // Saved before desktops had lasting names: the id is good within the same boot only.
+                guard r.boot == Boot.id, let s = r.space, current.values.contains(where: { $0.contains { $0.id == s } }) else { return nil }
+                ids.insert(s)
+                continue
+            }
+            let anywhere = current.values.lazy.flatMap { $0 }.first { $0.key == key }?.id
+            guard let home = savedDesktops?.first(where: { $0.value.contains(key) }), let n = home.value.firstIndex(of: key),
+                  let there = current[home.key], !there.isEmpty else {
+                guard let anywhere else { return nil }   // a desktop that is gone or unknown: do not guess
+                ids.insert(anywhere)
+                continue
+            }
+            ids.insert(there.first { $0.key == key }?.id ?? there[min(n, there.count - 1)].id)
         }
-        guard ids.count == 1, let id = ids.first, spaceIndex[id]?.userDesktop == true else { return nil }
-        return id
+        return ids.count == 1 ? ids.first : nil
     }
 
     /// A saved frame can end up outside every display (resolution changed, display swapped for a smaller one).
